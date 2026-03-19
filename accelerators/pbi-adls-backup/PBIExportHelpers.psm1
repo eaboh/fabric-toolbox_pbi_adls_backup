@@ -1,0 +1,697 @@
+﻿#Requires -Modules MicrosoftPowerBIMgmt.Profile, MicrosoftPowerBIMgmt.Workspaces, MicrosoftPowerBIMgmt.Data
+
+<#
+.SYNOPSIS
+    Helper functions for Power BI workspace export and import (regional migration).
+.DESCRIPTION
+    Provides functions to export/import reports (.pbix), paginated reports (.rdl),
+    dataflows (JSON), dashboard metadata, and manage ADLS Gen2 backup files for
+    XMLA .abf relocation during tenant regional migration.
+#>
+
+# PBIBackupHelpers.psm1 must be loaded by the caller before this module.
+# We import it here with -Global so it stays visible in the caller's scope.
+$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
+Import-Module (Join-Path $scriptDir "PBIBackupHelpers.psm1") -Global
+
+# ============================================================================
+# Reports (.pbix)
+# ============================================================================
+
+function Export-PBIReportFile {
+    <#
+    .SYNOPSIS
+        Downloads a Power BI report as a .pbix file to a local directory.
+    .OUTPUTS
+        The full path to the exported .pbix file, or $null on failure.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$WorkspaceId,
+        [Parameter(Mandatory)][string]$ReportId,
+        [Parameter(Mandatory)][string]$ReportName,
+        [Parameter(Mandatory)][string]$OutputDirectory,
+        [string]$LogFilePath
+    )
+
+    if (-not (Test-Path $OutputDirectory)) {
+        New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
+    }
+
+    $safeName = $ReportName -replace '[<>:"/\\|?*]', '_'
+    $outPath = Join-Path $OutputDirectory "$safeName.pbix"
+
+    try {
+        Export-PowerBIReport -WorkspaceId $WorkspaceId -Id $ReportId -OutFile $outPath -ErrorAction Stop
+        Write-Log -Message "    Exported report '$ReportName' -> $outPath" -Level Success -LogFilePath $LogFilePath
+        return $outPath
+    }
+    catch {
+        Write-Log -Message "    Failed to export report '$ReportName': $($_.Exception.Message)" -Level Error -LogFilePath $LogFilePath
+        return $null
+    }
+}
+
+function Import-PBIReportFile {
+    <#
+    .SYNOPSIS
+        Imports a .pbix file into a Power BI workspace via the imports API.
+    .OUTPUTS
+        The import result object, or $null on failure.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$WorkspaceId,
+        [Parameter(Mandatory)][string]$FilePath,
+        [Parameter(Mandatory)][string]$DisplayName,
+        [ValidateSet('Abort', 'CreateOrOverwrite', 'Overwrite', 'GenerateUniqueName')]
+        [string]$NameConflict = 'CreateOrOverwrite',
+        [string]$LogFilePath
+    )
+
+    try {
+        $safeName = [Uri]::EscapeDataString($DisplayName)
+        $endpoint = "https://api.powerbi.com/v1.0/myorg/groups/$WorkspaceId/imports?datasetDisplayName=$safeName&nameConflict=$NameConflict"
+
+        $fileBytes = [System.IO.File]::ReadAllBytes($FilePath)
+        $fileName = [System.IO.Path]::GetFileName($FilePath)
+
+        $boundary = [System.Guid]::NewGuid().ToString()
+        $contentType = "multipart/form-data; boundary=----FormBoundary$boundary"
+
+        $bodyLines = @(
+            "------FormBoundary$boundary"
+            "Content-Disposition: form-data; name=`"file`"; filename=`"$fileName`""
+            "Content-Type: application/x-zip-compressed"
+            ""
+        )
+        $headerBytes = [System.Text.Encoding]::UTF8.GetBytes(($bodyLines -join "`r`n") + "`r`n")
+        $footerBytes = [System.Text.Encoding]::UTF8.GetBytes("`r`n------FormBoundary$boundary--`r`n")
+
+        $bodyStream = New-Object System.IO.MemoryStream
+        $bodyStream.Write($headerBytes, 0, $headerBytes.Length)
+        $bodyStream.Write($fileBytes, 0, $fileBytes.Length)
+        $bodyStream.Write($footerBytes, 0, $footerBytes.Length)
+        $body = $bodyStream.ToArray()
+        $bodyStream.Dispose()
+
+        $token = Get-PBIAccessTokenString
+        $headers = @{ Authorization = "Bearer $token" }
+
+        $response = Invoke-RestMethod -Uri $endpoint -Method Post -Headers $headers `
+            -Body $body -ContentType $contentType -ErrorAction Stop
+
+        # Poll for completion
+        if ($response.id) {
+            $importId = $response.id
+            $pollEndpoint = "https://api.powerbi.com/v1.0/myorg/groups/$WorkspaceId/imports/$importId"
+            $status = $null
+            $maxAttempts = 120
+            $attempt = 0
+            while ($status -ne 'Succeeded' -and $status -ne 'Failed' -and $attempt -lt $maxAttempts) {
+                Start-Sleep -Seconds 2
+                $attempt++
+                $pollResult = Invoke-PowerBIRestMethod -Url $pollEndpoint -Method Get | ConvertFrom-Json
+                $status = $pollResult.importState
+            }
+
+            if ($status -eq 'Succeeded') {
+                Write-Log -Message "    Imported '$DisplayName' successfully." -Level Success -LogFilePath $LogFilePath
+                return $pollResult
+            }
+            else {
+                Write-Log -Message "    Import of '$DisplayName' ended with status: $status" -Level Error -LogFilePath $LogFilePath
+                return $null
+            }
+        }
+
+        Write-Log -Message "    Imported '$DisplayName' (no async polling needed)." -Level Success -LogFilePath $LogFilePath
+        return $response
+    }
+    catch {
+        Write-Log -Message "    Failed to import '$DisplayName': $($_.Exception.Message)" -Level Error -LogFilePath $LogFilePath
+        return $null
+    }
+}
+
+# ============================================================================
+# Paginated Reports (.rdl)
+# ============================================================================
+
+function Export-PBIPaginatedReportFile {
+    <#
+    .SYNOPSIS
+        Downloads a paginated report (.rdl) from a workspace to a local directory.
+    .OUTPUTS
+        The full path to the exported .rdl file, or $null on failure.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$WorkspaceId,
+        [Parameter(Mandatory)][string]$ReportId,
+        [Parameter(Mandatory)][string]$ReportName,
+        [Parameter(Mandatory)][string]$OutputDirectory,
+        [string]$LogFilePath
+    )
+
+    if (-not (Test-Path $OutputDirectory)) {
+        New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
+    }
+
+    $safeName = $ReportName -replace '[<>:"/\\|?*]', '_'
+
+    try {
+        $endpoint = "https://api.powerbi.com/v1.0/myorg/groups/$WorkspaceId/reports/$ReportId/Export"
+        $token = Get-PBIAccessTokenString
+        $headers = @{ Authorization = "Bearer $token" }
+
+        $response = Invoke-WebRequest -Uri $endpoint -Method Get -Headers $headers -ErrorAction Stop
+
+        # Try to get filename from response headers
+        $headerFileName = $null
+        if ($response.Headers.'x-powerbi-filename') {
+            $headerFileName = $response.Headers.'x-powerbi-filename'
+            if ($headerFileName -is [array]) { $headerFileName = $headerFileName[0] }
+        }
+        $fileName = if ($headerFileName) { $headerFileName } else { "$safeName.rdl" }
+        $outPath = Join-Path $OutputDirectory $fileName
+
+        [System.IO.File]::WriteAllBytes($outPath, $response.Content)
+        Write-Log -Message "    Exported paginated report '$ReportName' -> $outPath" -Level Success -LogFilePath $LogFilePath
+        return $outPath
+    }
+    catch {
+        Write-Log -Message "    Failed to export paginated report '$ReportName': $($_.Exception.Message)" -Level Error -LogFilePath $LogFilePath
+        return $null
+    }
+}
+
+function Import-PBIPaginatedReportFile {
+    <#
+    .SYNOPSIS
+        Imports a .rdl file into a Power BI workspace via the imports API.
+    .OUTPUTS
+        The import ID, or $null on failure.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$WorkspaceId,
+        [Parameter(Mandatory)][string]$FilePath,
+        [Parameter(Mandatory)][string]$DisplayName,
+        [ValidateSet('Abort', 'CreateOrOverwrite', 'Overwrite', 'GenerateUniqueName')]
+        [string]$NameConflict = 'CreateOrOverwrite',
+        [string]$LogFilePath
+    )
+
+    try {
+        $fileName = [System.IO.Path]::GetFileName($FilePath)
+        $safeDisplayName = [Uri]::EscapeDataString($fileName)
+        $endpoint = "https://api.powerbi.com/v1.0/myorg/groups/$WorkspaceId/imports?datasetDisplayName=$safeDisplayName&nameConflict=$NameConflict"
+
+        $boundary = [System.Guid]::NewGuid().ToString()
+        $fileBody = Get-Content -LiteralPath $FilePath -Raw -Encoding UTF8
+
+        $body = @"
+------FormBoundary$boundary
+Content-Disposition: form-data; name="$fileName"; filename="$fileName"
+Content-Type: application/rdl
+
+$fileBody
+------FormBoundary$boundary--
+
+"@
+        $contentType = "multipart/form-data; boundary=----FormBoundary$boundary"
+
+        $token = Get-PBIAccessTokenString
+        $headers = @{ Authorization = "Bearer $token" }
+
+        $response = Invoke-RestMethod -Uri $endpoint -Method Post -Headers $headers `
+            -Body $body -ContentType $contentType -ErrorAction Stop
+
+        $importId = $response.id
+        if (-not $importId) {
+            Write-Log -Message "    Imported paginated report '$DisplayName' (no async ID)." -Level Success -LogFilePath $LogFilePath
+            return $response
+        }
+
+        # Poll for completion
+        $pollEndpoint = "https://api.powerbi.com/v1.0/myorg/groups/$WorkspaceId/imports/$importId"
+        $status = $null
+        $maxAttempts = 60
+        $attempt = 0
+        while ($status -ne 'Succeeded' -and $status -ne 'Failed' -and $attempt -lt $maxAttempts) {
+            Start-Sleep -Seconds 2
+            $attempt++
+            $pollResult = Invoke-PowerBIRestMethod -Url $pollEndpoint -Method Get | ConvertFrom-Json
+            $status = $pollResult.importState
+        }
+
+        if ($status -eq 'Succeeded') {
+            Write-Log -Message "    Imported paginated report '$DisplayName' successfully." -Level Success -LogFilePath $LogFilePath
+            return $pollResult
+        }
+        else {
+            Write-Log -Message "    Paginated report '$DisplayName' import ended with status: $status" -Level Error -LogFilePath $LogFilePath
+            return $null
+        }
+    }
+    catch {
+        Write-Log -Message "    Failed to import paginated report '$DisplayName': $($_.Exception.Message)" -Level Error -LogFilePath $LogFilePath
+        return $null
+    }
+}
+
+# ============================================================================
+# Dataflows
+# ============================================================================
+
+function Export-PBIDataflowFile {
+    <#
+    .SYNOPSIS
+        Exports a dataflow definition (JSON) from a workspace to a local directory.
+    .OUTPUTS
+        The full path to the exported JSON file, or $null on failure.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$WorkspaceId,
+        [Parameter(Mandatory)][string]$DataflowId,
+        [Parameter(Mandatory)][string]$DataflowName,
+        [Parameter(Mandatory)][string]$OutputDirectory,
+        [string]$LogFilePath
+    )
+
+    if (-not (Test-Path $OutputDirectory)) {
+        New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
+    }
+
+    $safeName = $DataflowName -replace '[<>:"/\\|?*]', '_'
+    $outPath = Join-Path $OutputDirectory "$safeName.json"
+
+    try {
+        $endpoint = "https://api.powerbi.com/v1.0/myorg/groups/$WorkspaceId/dataflows/$DataflowId"
+        $response = Invoke-PowerBIRestMethod -Url $endpoint -Method Get
+        $response | Set-Content -Path $outPath -Encoding UTF8
+        Write-Log -Message "    Exported dataflow '$DataflowName' -> $outPath" -Level Success -LogFilePath $LogFilePath
+        return $outPath
+    }
+    catch {
+        Write-Log -Message "    Failed to export dataflow '$DataflowName': $($_.Exception.Message)" -Level Error -LogFilePath $LogFilePath
+        return $null
+    }
+}
+
+function Import-PBIDataflowFile {
+    <#
+    .SYNOPSIS
+        Imports a dataflow JSON file into a workspace via the Power BI imports API.
+    .DESCRIPTION
+        Strips partition information from the dataflow JSON before import (partitions
+        reference the source environment and cause failures on import).
+    .OUTPUTS
+        The import result, or $null on failure.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$WorkspaceId,
+        [Parameter(Mandatory)][string]$FilePath,
+        [Parameter(Mandatory)][string]$DisplayName,
+        [string]$LogFilePath
+    )
+
+    try {
+        $dfJson = Get-Content -LiteralPath $FilePath -Raw -Encoding UTF8 | ConvertFrom-Json
+
+        # Strip partitions — they reference source environment storage
+        foreach ($entity in $dfJson.entities) {
+            if ($entity.PSObject.Properties['partitions']) {
+                $entity.partitions = @()
+            }
+        }
+
+        $cleanJson = $dfJson | ConvertTo-Json -Depth 100
+
+        $endpoint = "https://api.powerbi.com/v1.0/myorg/groups/$WorkspaceId/imports?datasetDisplayName=model.json"
+
+        $token = Get-PBIAccessTokenString
+        $headers = @{ Authorization = "Bearer $token" }
+        $form = @{ file = $cleanJson }
+
+        $response = Invoke-RestMethod -Uri $endpoint -Method Post -Headers $headers `
+            -ContentType "multipart/form-data" -Form $form -ErrorAction Stop
+
+        $importId = $response.id
+        if (-not $importId) {
+            Write-Log -Message "    Imported dataflow '$DisplayName' (no async ID)." -Level Success -LogFilePath $LogFilePath
+            return $response
+        }
+
+        # Poll for completion
+        $pollEndpoint = "https://api.powerbi.com/v1.0/myorg/groups/$WorkspaceId/imports/$importId"
+        $status = $null
+        $maxAttempts = 60
+        $attempt = 0
+        while ($status -ne 'Succeeded' -and $status -ne 'Failed' -and $attempt -lt $maxAttempts) {
+            Start-Sleep -Seconds 2
+            $attempt++
+            $pollResult = Invoke-PowerBIRestMethod -Url $pollEndpoint -Method Get | ConvertFrom-Json
+            $status = $pollResult.importState
+        }
+
+        if ($status -eq 'Succeeded') {
+            Write-Log -Message "    Imported dataflow '$DisplayName' successfully." -Level Success -LogFilePath $LogFilePath
+            return $pollResult
+        }
+        else {
+            Write-Log -Message "    Dataflow '$DisplayName' import ended with status: $status" -Level Error -LogFilePath $LogFilePath
+            return $null
+        }
+    }
+    catch {
+        Write-Log -Message "    Failed to import dataflow '$DisplayName': $($_.Exception.Message)" -Level Error -LogFilePath $LogFilePath
+        return $null
+    }
+}
+
+# ============================================================================
+# Dashboards (metadata export only)
+# ============================================================================
+
+function Export-PBIDashboardMetadata {
+    <#
+    .SYNOPSIS
+        Exports dashboard metadata (tiles, source reports/datasets) as a JSON manifest.
+    .DESCRIPTION
+        There is no import API for dashboards. This manifest is a reference for
+        manual recreation after import.
+    .OUTPUTS
+        The full path to the manifest JSON, or $null on failure.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$WorkspaceId,
+        [Parameter(Mandatory)][string]$OutputDirectory,
+        [string]$LogFilePath
+    )
+
+    try {
+        $dashEndpoint = "https://api.powerbi.com/v1.0/myorg/groups/$WorkspaceId/dashboards"
+        $dashResult = Invoke-PowerBIRestMethod -Url $dashEndpoint -Method Get | ConvertFrom-Json
+        $dashboards = $dashResult.value
+
+        if (-not $dashboards -or $dashboards.Count -eq 0) {
+            Write-Log -Message "    No dashboards found." -Level Info -LogFilePath $LogFilePath
+            return $null
+        }
+
+        $manifest = @()
+        foreach ($dashboard in $dashboards) {
+            $tilesEndpoint = "https://api.powerbi.com/v1.0/myorg/groups/$WorkspaceId/dashboards/$($dashboard.id)/tiles"
+            $tilesResult = Invoke-PowerBIRestMethod -Url $tilesEndpoint -Method Get | ConvertFrom-Json
+
+            $manifest += [PSCustomObject]@{
+                id          = $dashboard.id
+                displayName = $dashboard.displayName
+                isReadOnly  = $dashboard.isReadOnly
+                tiles       = $tilesResult.value
+            }
+        }
+
+        if (-not (Test-Path $OutputDirectory)) {
+            New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
+        }
+
+        $outPath = Join-Path $OutputDirectory "dashboard-manifest.json"
+        $manifest | ConvertTo-Json -Depth 10 | Set-Content -Path $outPath -Encoding UTF8
+        Write-Log -Message "    Exported $($dashboards.Count) dashboard(s) metadata -> $outPath" -Level Success -LogFilePath $LogFilePath
+        return $outPath
+    }
+    catch {
+        Write-Log -Message "    Failed to export dashboard metadata: $($_.Exception.Message)" -Level Error -LogFilePath $LogFilePath
+        return $null
+    }
+}
+
+# ============================================================================
+# Workspace Item Enumeration
+# ============================================================================
+
+function Get-PBIWorkspaceItems {
+    <#
+    .SYNOPSIS
+        Enumerates all items in a workspace by type.
+    .OUTPUTS
+        A PSCustomObject with arrays: Reports, PaginatedReports, Datasets, Dataflows, Dashboards.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$WorkspaceId,
+        [string]$LogFilePath
+    )
+
+    $result = [PSCustomObject]@{
+        Reports          = @()
+        PaginatedReports = @()
+        Datasets         = @()
+        Dataflows        = @()
+        Dashboards       = @()
+    }
+
+    try {
+        # Reports (standard + paginated via type filtering)
+        $reportsEndpoint = "https://api.powerbi.com/v1.0/myorg/groups/$WorkspaceId/reports"
+        $reportsResult = Invoke-PowerBIRestMethod -Url $reportsEndpoint -Method Get | ConvertFrom-Json
+        if ($reportsResult.value) {
+            $result.Reports = @($reportsResult.value | Where-Object { $_.reportType -ne 'PaginatedReport' })
+            $result.PaginatedReports = @($reportsResult.value | Where-Object { $_.reportType -eq 'PaginatedReport' })
+        }
+    }
+    catch {
+        Write-Log -Message "  Warning: Could not enumerate reports: $($_.Exception.Message)" -Level Warning -LogFilePath $LogFilePath
+    }
+
+    try {
+        $result.Datasets = @(Get-PowerBIDataset -WorkspaceId $WorkspaceId)
+    }
+    catch {
+        Write-Log -Message "  Warning: Could not enumerate datasets: $($_.Exception.Message)" -Level Warning -LogFilePath $LogFilePath
+    }
+
+    try {
+        $dfEndpoint = "https://api.powerbi.com/v1.0/myorg/groups/$WorkspaceId/dataflows"
+        $dfResult = Invoke-PowerBIRestMethod -Url $dfEndpoint -Method Get | ConvertFrom-Json
+        if ($dfResult.value) {
+            $result.Dataflows = @($dfResult.value)
+        }
+    }
+    catch {
+        Write-Log -Message "  Warning: Could not enumerate dataflows: $($_.Exception.Message)" -Level Warning -LogFilePath $LogFilePath
+    }
+
+    try {
+        $dashEndpoint = "https://api.powerbi.com/v1.0/myorg/groups/$WorkspaceId/dashboards"
+        $dashResult = Invoke-PowerBIRestMethod -Url $dashEndpoint -Method Get | ConvertFrom-Json
+        if ($dashResult.value) {
+            $result.Dashboards = @($dashResult.value)
+        }
+    }
+    catch {
+        Write-Log -Message "  Warning: Could not enumerate dashboards: $($_.Exception.Message)" -Level Warning -LogFilePath $LogFilePath
+    }
+
+    return $result
+}
+
+# ============================================================================
+# ADLS Gen2 Backup File Management
+# ============================================================================
+
+function Rename-ADLSBackupFolder {
+    <#
+    .SYNOPSIS
+        Renames (copies + deletes) a workspace backup folder in ADLS Gen2
+        from {WorkspaceName}/ to {WorkspaceName}_{RunId}/.
+    .DESCRIPTION
+        ADLS Gen2 blob storage doesn't support atomic folder rename.
+        This function copies all blobs from the source prefix to the destination
+        prefix, then deletes the originals.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$StorageAccountName,
+        [Parameter(Mandatory)][string]$ContainerName,
+        [Parameter(Mandatory)][string]$WorkspaceName,
+        [Parameter(Mandatory)][string]$RunId,
+        [Parameter(Mandatory)][object]$StorageContext,
+        [string]$LogFilePath
+    )
+
+    $sourcePrefix = "$WorkspaceName/"
+    $destPrefix = "${WorkspaceName}_${RunId}/"
+
+    Write-Log -Message "    Renaming ADLS folder: $sourcePrefix -> $destPrefix" -Level Info -LogFilePath $LogFilePath
+
+    try {
+        $blobs = Get-AzStorageBlob -Container $ContainerName -Prefix $sourcePrefix -Context $StorageContext -ErrorAction Stop
+
+        if (-not $blobs -or $blobs.Count -eq 0) {
+            Write-Log -Message "    No blobs found under '$sourcePrefix'. Nothing to rename." -Level Warning -LogFilePath $LogFilePath
+            return $destPrefix
+        }
+
+        foreach ($blob in $blobs) {
+            $destName = $blob.Name -replace "^$([regex]::Escape($sourcePrefix))", $destPrefix
+            Start-AzStorageBlobCopy -SrcBlob $blob.Name -SrcContainer $ContainerName `
+                -DestBlob $destName -DestContainer $ContainerName -Context $StorageContext -Force -ErrorAction Stop | Out-Null
+
+            # Wait for copy to complete
+            Get-AzStorageBlobCopyState -Blob $destName -Container $ContainerName -Context $StorageContext -WaitForComplete | Out-Null
+        }
+
+        # Delete originals after all copies succeed
+        foreach ($blob in $blobs) {
+            Remove-AzStorageBlob -Blob $blob.Name -Container $ContainerName -Context $StorageContext -Force -ErrorAction Stop
+        }
+
+        Write-Log -Message "    Renamed $($blobs.Count) blob(s) from '$sourcePrefix' to '$destPrefix'." -Level Success -LogFilePath $LogFilePath
+        return $destPrefix
+    }
+    catch {
+        Write-Log -Message "    Failed to rename ADLS folder: $($_.Exception.Message)" -Level Error -LogFilePath $LogFilePath
+        throw
+    }
+}
+
+function Copy-ADLSBackupFiles {
+    <#
+    .SYNOPSIS
+        Copies .abf files from a renamed backup folder to the newly attached workspace folder.
+    .DESCRIPTION
+        After the new workspace is created and attached to ADLS, a fresh
+        {WorkspaceName}/ folder exists. This function copies .abf files from
+        {WorkspaceName}_{RunId}/ into {WorkspaceName}/.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ContainerName,
+        [Parameter(Mandatory)][string]$SourcePrefix,
+        [Parameter(Mandatory)][string]$WorkspaceName,
+        [Parameter(Mandatory)][object]$StorageContext,
+        [string]$LogFilePath
+    )
+
+    $destPrefix = "$WorkspaceName/"
+
+    Write-Log -Message "    Copying .abf files from '$SourcePrefix' to '$destPrefix'" -Level Info -LogFilePath $LogFilePath
+
+    try {
+        $blobs = Get-AzStorageBlob -Container $ContainerName -Prefix $SourcePrefix -Context $StorageContext -ErrorAction Stop |
+            Where-Object { $_.Name -like '*.abf' }
+
+        if (-not $blobs -or $blobs.Count -eq 0) {
+            Write-Log -Message "    No .abf files found under '$SourcePrefix'." -Level Warning -LogFilePath $LogFilePath
+            return @()
+        }
+
+        $copiedFiles = @()
+        foreach ($blob in $blobs) {
+            $fileName = [System.IO.Path]::GetFileName($blob.Name)
+            $destName = "$destPrefix$fileName"
+
+            Start-AzStorageBlobCopy -SrcBlob $blob.Name -SrcContainer $ContainerName `
+                -DestBlob $destName -DestContainer $ContainerName -Context $StorageContext -Force -ErrorAction Stop | Out-Null
+
+            Get-AzStorageBlobCopyState -Blob $destName -Container $ContainerName -Context $StorageContext -WaitForComplete | Out-Null
+
+            $copiedFiles += $fileName
+        }
+
+        Write-Log -Message "    Copied $($copiedFiles.Count) .abf file(s) to '$destPrefix'." -Level Success -LogFilePath $LogFilePath
+        return $copiedFiles
+    }
+    catch {
+        Write-Log -Message "    Failed to copy .abf files: $($_.Exception.Message)" -Level Error -LogFilePath $LogFilePath
+        throw
+    }
+}
+
+# ============================================================================
+# Export Manifest
+# ============================================================================
+
+function New-ExportManifest {
+    <#
+    .SYNOPSIS
+        Creates a new export manifest object.
+    .OUTPUTS
+        A PSCustomObject representing the manifest.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$RunId,
+        [string]$ExportPath
+    )
+
+    return [PSCustomObject]@{
+        runId       = $RunId
+        exportDate  = (Get-Date -Format "yyyy-MM-ddTHH:mm:ssZ")
+        exportPath  = $ExportPath
+        workspaces  = @()
+    }
+}
+
+function Save-ExportManifest {
+    <#
+    .SYNOPSIS
+        Writes the manifest object to manifest.json in the export directory.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][object]$Manifest,
+        [Parameter(Mandatory)][string]$ExportPath
+    )
+
+    $outPath = Join-Path $ExportPath "manifest.json"
+    $Manifest | ConvertTo-Json -Depth 10 | Set-Content -Path $outPath -Encoding UTF8
+    return $outPath
+}
+
+function Import-ExportManifest {
+    <#
+    .SYNOPSIS
+        Reads a manifest.json from an export directory.
+    .OUTPUTS
+        The manifest PSCustomObject.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$ExportPath
+    )
+
+    $manifestPath = Join-Path $ExportPath "manifest.json"
+    if (-not (Test-Path $manifestPath)) {
+        throw "Manifest file not found: $manifestPath"
+    }
+
+    return Get-Content -Path $manifestPath -Raw | ConvertFrom-Json
+}
+
+# ============================================================================
+# Module Exports
+# ============================================================================
+
+Export-ModuleMember -Function @(
+    'Export-PBIReportFile'
+    'Import-PBIReportFile'
+    'Export-PBIPaginatedReportFile'
+    'Import-PBIPaginatedReportFile'
+    'Export-PBIDataflowFile'
+    'Import-PBIDataflowFile'
+    'Export-PBIDashboardMetadata'
+    'Get-PBIWorkspaceItems'
+    'Rename-ADLSBackupFolder'
+    'Copy-ADLSBackupFiles'
+    'New-ExportManifest'
+    'Save-ExportManifest'
+    'Import-ExportManifest'
+)

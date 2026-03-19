@@ -72,6 +72,8 @@ param(
 
     [string[]]$DatasetFilter,
 
+    [switch]$IncludeWorkspaceMetadata,
+
     [string]$LogFilePath
 )
 
@@ -105,6 +107,9 @@ if (-not $boundParams.ContainsKey('ExcludeWorkspaces') -and $config.excludeWorks
 if (-not $boundParams.ContainsKey('DatasetFilter') -and $config.datasetFilter) {
     $DatasetFilter = @($config.datasetFilter)
 }
+if (-not $boundParams.ContainsKey('IncludeWorkspaceMetadata') -and $config.includeWorkspaceMetadata -eq $true) {
+    $IncludeWorkspaceMetadata = [switch]::new($true)
+}
 $logTimestamp = Get-Date -Format "yyyyMMdd_HHmmss"
 
 if (-not $LogFilePath) {
@@ -131,6 +136,9 @@ $totalWorkspaces = 0
 $totalModels = 0
 $totalSuccess = 0
 $totalFailed = 0
+
+# Workspace metadata accumulator
+$workspaceMetadataList = @()
 
 # --- Authenticate ---
 Write-Log -Message "=== Power BI Semantic Model Backup ===" -Level Info -LogFilePath $LogFilePath
@@ -192,6 +200,12 @@ foreach ($workspace in $workspaces) {
 
     $totalWorkspaces++
     Write-Log -Message "--- Processing Workspace: $($workspace.Name) ---" -Level Info -LogFilePath $LogFilePath
+
+    # Capture workspace metadata if requested
+    if ($IncludeWorkspaceMetadata) {
+        $wsMeta = Get-WorkspaceDetailedMetadata -Workspace $workspace -LogFilePath $LogFilePath
+        $workspaceMetadataList += $wsMeta
+    }
 
     # Ensure ADLS connection
     if ($PSCmdlet.ShouldProcess($workspace.Name, "Assign Dataflow Storage")) {
@@ -276,6 +290,12 @@ foreach ($workspace in $workspaces) {
     }
 }
 
+# --- Export Workspace Metadata ---
+if ($IncludeWorkspaceMetadata -and $workspaceMetadataList.Count -gt 0) {
+    $metadataPath = Join-Path $logDir ("Backup_{0}_workspace_metadata.json" -f $logTimestamp)
+    Export-WorkspaceMetadata -Metadata $workspaceMetadataList -OutputPath $metadataPath -LogFilePath $LogFilePath
+}
+
 # --- Summary ---
 Write-Log -Message "=== Backup Summary ===" -Level Info -LogFilePath $LogFilePath
 Write-Log -Message "Workspaces processed : $totalWorkspaces" -Level Info -LogFilePath $LogFilePath
@@ -287,4 +307,7 @@ if ($totalFailed -gt 0) {
 Write-Log -Message "Log file             : $LogFilePath" -Level Info -LogFilePath $LogFilePath
 Write-Log -Message "Success log          : $SuccessLogPath" -Level Info -LogFilePath $LogFilePath
 Write-Log -Message "Failure log          : $FailureLogPath" -Level Info -LogFilePath $LogFilePath
+if ($IncludeWorkspaceMetadata -and $workspaceMetadataList.Count -gt 0) {
+    Write-Log -Message "Workspace metadata   : $metadataPath" -Level Info -LogFilePath $LogFilePath
+}
 Write-Log -Message "=== Backup Complete ===" -Level Info -LogFilePath $LogFilePath

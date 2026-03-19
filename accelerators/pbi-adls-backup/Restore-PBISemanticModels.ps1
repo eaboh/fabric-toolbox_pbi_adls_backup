@@ -65,6 +65,10 @@ param(
 
     [switch]$AllowOverwrite,
 
+    [switch]$RestoreWorkspaceMetadata,
+
+    [string]$WorkspaceMetadataPath,
+
     [string]$LogFilePath
 )
 
@@ -80,6 +84,11 @@ if (-not $ConfigFilePath) {
 $config = Import-BackupConfig -Path $ConfigFilePath
 
 $logTimestamp = Get-Date -Format "yyyyMMdd_HHmmss"
+
+$boundParams = $PSBoundParameters
+if (-not $boundParams.ContainsKey('RestoreWorkspaceMetadata') -and $config.restoreWorkspaceMetadata -eq $true) {
+    $RestoreWorkspaceMetadata = [switch]::new($true)
+}
 
 if (-not $LogFilePath) {
     $logDir = if ($config.logDirectory) { $config.logDirectory } else { Join-Path $scriptDir "logs" }
@@ -110,6 +119,27 @@ Write-Log -Message "=== Power BI Semantic Model Restore ===" -Level Info -LogFil
 Write-Log -Message "Authenticating to Power BI Service..." -Level Info -LogFilePath $LogFilePath
 $token = Connect-PBIServiceAuthenticated
 Write-Log -Message "Authentication successful." -Level Success -LogFilePath $LogFilePath
+
+# --- Restore Workspace Metadata (if requested) ---
+if ($RestoreWorkspaceMetadata) {
+    Write-Log -Message "--- Workspace Metadata Restore ---" -Level Info -LogFilePath $LogFilePath
+    $metadataList = Import-WorkspaceMetadata -Path $WorkspaceMetadataPath -LogDirectory $logDir -LogFilePath $LogFilePath
+    if ($metadataList) {
+        # Find the entry matching the target workspace
+        $targetMeta = $metadataList | Where-Object { $_.name -eq $WorkspaceName }
+        if ($targetMeta) {
+            Write-Log -Message "Found metadata for workspace '$WorkspaceName'. Ensuring workspace exists..." -Level Info -LogFilePath $LogFilePath
+            New-OrUpdateWorkspace -WorkspaceMetadata $targetMeta -LogFilePath $LogFilePath
+            Sync-WorkspaceUsers -WorkspaceMetadata $targetMeta -LogFilePath $LogFilePath
+        }
+        else {
+            Write-Log -Message "No metadata entry found for workspace '$WorkspaceName' in the metadata file. Skipping metadata restore." -Level Warning -LogFilePath $LogFilePath
+        }
+    }
+    else {
+        Write-Log -Message "No workspace metadata loaded. Skipping metadata restore." -Level Warning -LogFilePath $LogFilePath
+    }
+}
 
 # --- Resolve Workspace ---
 Write-Log -Message "Looking up workspace '$WorkspaceName'..." -Level Info -LogFilePath $LogFilePath

@@ -1,0 +1,15 @@
+{
+  "capacityNames": [],
+  "dataflowStorageAccountName": "",
+  "workspaceFilter": [],
+  "excludeWorkspaces": [],
+  "datasetFilter": [],
+  "includeWorkspaceMetadata": false,
+  "exportPath": "",
+  "targetCapacityName": "",
+  "includeXmlaBackup": true,
+  "skipXmlaRestore": false,
+  "adlsStorageAccountName": "",
+  "adlsContainerName": "power-bi-backup",
+  "adlsResourceGroup": ""
+}

@@ -1,6 +1,11 @@
 # Backup files
 *.abf
 
+# Exported artefacts
+*.pbix
+*.rdl
+export/
+
 # Log files
 *.log
 logs/
