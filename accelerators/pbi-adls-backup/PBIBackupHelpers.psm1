@@ -388,7 +388,7 @@ function Export-WorkspaceMetadata {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
 
-    $Metadata | ConvertTo-Json -Depth 5 | Set-Content -Path $OutputPath -Encoding UTF8
+    $Metadata | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $OutputPath -Encoding UTF8
     Write-Log -Message "Workspace metadata exported to: $OutputPath" -Level Success -LogFilePath $LogFilePath
 }
 
@@ -601,6 +601,43 @@ function Test-WorkspaceHasXmlaEndpoint {
     return [bool]$Workspace.IsOnDedicatedCapacity
 }
 
+function Get-CapacityStatus {
+    <#
+    .SYNOPSIS
+        Checks if a capacity is active and available for operations.
+    .DESCRIPTION
+        Queries the Power BI Admin API to determine if a capacity is in an active state.
+        Returns $true if active, $false if paused/inactive or if the check fails.
+    .OUTPUTS
+        Boolean indicating whether the capacity is active.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$CapacityId,
+
+        [string]$LogFilePath
+    )
+
+    try {
+        $endpoint = "https://api.powerbi.com/v1.0/myorg/admin/capacities/$CapacityId"
+        $response = Invoke-PowerBIRestMethod -Url $endpoint -Method Get -ErrorAction Stop | ConvertFrom-Json
+        
+        if ($response.state -eq "Active") {
+            return $true
+        }
+        else {
+            Write-Log -Message "  Capacity $CapacityId is in state: $($response.state)" -Level Warning -LogFilePath $LogFilePath
+            return $false
+        }
+    }
+    catch {
+        Write-Log -Message "  Warning: Could not retrieve capacity status for $CapacityId : $($_.Exception.Message)" -Level Warning -LogFilePath $LogFilePath
+        # Return false on error to prevent operations on potentially inactive capacity
+        return $false
+    }
+}
+
 Export-ModuleMember -Function @(
     'Write-Log'
     'Connect-PBIServiceAuthenticated'
@@ -611,6 +648,7 @@ Export-ModuleMember -Function @(
     'Test-DatasetMatchesFilter'
     'Import-BackupConfig'
     'Get-CapacityIdsByName'
+    'Get-CapacityStatus'
     'Get-WorkspaceDetailedMetadata'
     'Export-WorkspaceMetadata'
     'Import-WorkspaceMetadata'

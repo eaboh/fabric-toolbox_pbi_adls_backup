@@ -1,15 +1,15 @@
 {
-  "capacityNames": [],
-  "dataflowStorageAccountName": "",
-  "workspaceFilter": [],
+  "capacityNames": ["Trial-20260210T234525Z-IUeWdzshLUO--9qnMfSxXQ"],
+  "dataflowStorageAccountName": "backupadlsgen2",
+  "workspaceFilter": ["SpecialK","[SpecialK]","EB Test LSM","workspace with identity","workspace identity 2"],
   "excludeWorkspaces": [],
   "datasetFilter": [],
   "includeWorkspaceMetadata": false,
-  "exportPath": "",
-  "targetCapacityName": "",
+  "exportPath": "C:\\Users\\erikbohn\\OneDrive - Microsoft\\Desktop\\exportPBI",
+  "targetCapacityName": "Trial-20260210T234525Z-IUeWdzshLUO--9qnMfSxXQ",
   "includeXmlaBackup": true,
   "skipXmlaRestore": false,
-  "adlsStorageAccountName": "",
+  "adlsStorageAccountName": "backupadlsgen2",
   "adlsContainerName": "power-bi-backup",
-  "adlsResourceGroup": ""
+  "adlsResourceGroup": "CMF_LSM_XRegion"
 }

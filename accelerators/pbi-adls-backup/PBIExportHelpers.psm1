@@ -34,10 +34,12 @@ function Export-PBIReportFile {
         [string]$LogFilePath
     )
 
-    if (-not (Test-Path $OutputDirectory)) {
+    if (-not (Test-Path -LiteralPath $OutputDirectory)) {
         New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
     }
 
+    # Only sanitize characters that are truly invalid in Windows file names
+    # Preserve brackets and other special characters when possible
     $safeName = $ReportName -replace '[<>:"/\\|?*]', '_'
     $outPath = Join-Path $OutputDirectory "$safeName.pbix"
     $outPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($outPath)
@@ -468,10 +470,11 @@ function Export-PBIPaginatedReportFile {
         [string]$LogFilePath
     )
 
-    if (-not (Test-Path $OutputDirectory)) {
-        New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $OutputDirectory)) {
+        New-Item -ItemType Directory -LiteralPath $OutputDirectory -Force | Out-Null
     }
 
+    # Only sanitize truly invalid characters, preserve special chars like brackets
     $safeName = $ReportName -replace '[<>:"/\\|?*]', '_'
 
     try {
@@ -596,17 +599,18 @@ function Export-PBIDataflowFile {
         [string]$LogFilePath
     )
 
-    if (-not (Test-Path $OutputDirectory)) {
-        New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $OutputDirectory)) {
+        New-Item -ItemType Directory -LiteralPath $OutputDirectory -Force | Out-Null
     }
 
+    # Only sanitize truly invalid characters, preserve special chars like brackets
     $safeName = $DataflowName -replace '[<>:"/\\|?*]', '_'
     $outPath = Join-Path $OutputDirectory "$safeName.json"
 
     try {
         $endpoint = "https://api.powerbi.com/v1.0/myorg/groups/$WorkspaceId/dataflows/$DataflowId"
         $response = Invoke-PowerBIRestMethod -Url $endpoint -Method Get
-        $response | Set-Content -Path $outPath -Encoding UTF8
+        $response | Set-Content -LiteralPath $outPath -Encoding UTF8
         Write-Log -Message "    Exported dataflow '$DataflowName' -> $outPath" -Level Success -LogFilePath $LogFilePath
         return $outPath
     }
@@ -737,7 +741,7 @@ function Export-PBIDashboardMetadata {
         }
 
         $outPath = Join-Path $OutputDirectory "dashboard-manifest.json"
-        $manifest | ConvertTo-Json -Depth 10 | Set-Content -Path $outPath -Encoding UTF8
+        $manifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $outPath -Encoding UTF8
         Write-Log -Message "    Exported $($dashboards.Count) dashboard(s) metadata -> $outPath" -Level Success -LogFilePath $LogFilePath
         return $outPath
     }
@@ -967,7 +971,7 @@ function Save-ExportManifest {
     )
 
     $outPath = Join-Path $ExportPath "manifest.json"
-    $Manifest | ConvertTo-Json -Depth 10 | Set-Content -Path $outPath -Encoding UTF8
+    $Manifest | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $outPath -Encoding UTF8
     return $outPath
 }
 

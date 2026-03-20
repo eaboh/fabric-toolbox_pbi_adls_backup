@@ -213,10 +213,16 @@ foreach ($workspace in $workspaces) {
         continue
     }
 
+    # Skip personal workspaces
+    if ($workspace.Type -eq "PersonalGroup") {
+        Write-Log -Message "Skipping personal workspace '$($workspace.Name)' (personal workspaces not supported for backup)." -Level Info -LogFilePath $LogFilePath
+        continue
+    }
+
     $totalWorkspaces++
     Write-Log -Message "--- Exporting Workspace: $($workspace.Name) ---" -Level Info -LogFilePath $LogFilePath
 
-    $wsExportDir = Join-Path $ExportRunPath $($workspace.Name -replace '[<>:"/\\|?*]', '_')
+    $wsExportDir = Join-Path $ExportRunPath $(($workspace.Name.Trim() -replace '[<>:"/\\|?*]', '_').TrimEnd('. '))
     if (-not (Test-Path $wsExportDir)) {
         New-Item -ItemType Directory -Path $wsExportDir -Force | Out-Null
     }
@@ -238,9 +244,24 @@ foreach ($workspace in $workspaces) {
     if ($PSCmdlet.ShouldProcess($workspace.Name, "Export workspace metadata")) {
         $wsMeta = Get-WorkspaceDetailedMetadata -Workspace $workspace -LogFilePath $LogFilePath
         $metaPath = Join-Path $wsExportDir "workspace-metadata.json"
-        $wsMeta | ConvertTo-Json -Depth 10 | Set-Content -Path $metaPath -Encoding UTF8
+        $wsMeta | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $metaPath -Encoding UTF8
         $wsManifestEntry.metadataFile = "workspace-metadata.json"
         Write-Log -Message "  Exported workspace metadata." -Level Success -LogFilePath $LogFilePath
+    }
+
+    # --- Check Capacity Status (for dedicated capacity workspaces) ---
+    if ($workspace.IsOnDedicatedCapacity -and $workspace.CapacityId) {
+        $capacityActive = Get-CapacityStatus -CapacityId $workspace.CapacityId -LogFilePath $LogFilePath
+        
+        if (-not $capacityActive) {
+            Write-Log -Message "Workspace '$($workspace.Name)': Skipping content export - capacity is not active (ID: $($workspace.CapacityId))." -Level Warning -LogFilePath $LogFilePath
+            $escapedWs = $workspace.Name -replace '"', '""'
+            Add-Content -Path $FailureLogPath -Value ('"' + $escapedWs + '","Workspace","All Items","Capacity inactive - workspace skipped"')
+            
+            # Add workspace entry to manifest (with metadata only)
+            $manifest.workspaces += $wsManifestEntry
+            continue
+        }
     }
 
     # --- Enumerate Items ---
@@ -446,7 +467,8 @@ foreach ($workspace in $workspaces) {
 
         # Refresh token for XMLA
         $token = Get-PBIAccessTokenString
-        $xmlaEndpoint = "powerbi://api.powerbi.com/v1.0/myorg/$($workspace.Name)"
+        $encodedWsName = [Uri]::EscapeDataString($workspace.Name)
+        $xmlaEndpoint = "powerbi://api.powerbi.com/v1.0/myorg/$encodedWsName"
         $connectionString = "DataSource=$xmlaEndpoint;Password=$token;"
 
         $semanticModelsDir = Join-Path $wsExportDir "SemanticModels"
@@ -501,7 +523,7 @@ foreach ($workspace in $workspaces) {
                             adlsFolder     = "$($workspace.Name)/"
                         } | ConvertTo-Json -Depth 5
                         $metaFilePath = Join-Path $semanticModelsDir "$($dataset.Name -replace '[<>:"/\\|?*]', '_').abf.meta.json"
-                        Set-Content -Path $metaFilePath -Value $metaJson -Encoding UTF8
+                        Set-Content -LiteralPath $metaFilePath -Value $metaJson -Encoding UTF8
 
                         $wsManifestEntry.semanticModels += [PSCustomObject]@{
                             id             = $dataset.Id
