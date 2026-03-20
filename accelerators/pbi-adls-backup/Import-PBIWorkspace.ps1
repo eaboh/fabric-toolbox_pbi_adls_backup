@@ -259,6 +259,9 @@ function Write-ImportCSV {
     }
 }
 
+# --- Pending cross-workspace rebinds (processed in Phase 2) ---
+$crossWorkspaceRebinds = @()
+
 # --- Process Workspaces ---
 foreach ($wsEntry in $manifest.workspaces) {
 
@@ -379,6 +382,13 @@ foreach ($wsEntry in $manifest.workspaces) {
     if ($wsEntry.reports -and $wsEntry.reports.Count -gt 0) {
         Write-Log -Message "  Importing $($wsEntry.reports.Count) report(s)..." -Level Info -LogFilePath $LogFilePath
         foreach ($rptEntry in $wsEntry.reports) {
+            # Skip reports that were not exported (metadata-only entries)
+            if ($rptEntry.skipped) {
+                Write-Log -Message "    Skipping report '$($rptEntry.name)': $($rptEntry.skipReason)" -Level Warning -LogFilePath $LogFilePath
+                Write-ImportCSV -Type Failure -WsName $wsName -ArtifactType 'Report' -ArtifactName $rptEntry.name -Detail "Skipped: $($rptEntry.skipReason)"
+                continue
+            }
+
             $rptFile = Join-Path $wsExportDir $rptEntry.file
             if (-not (Test-Path $rptFile)) {
                 Write-Log -Message "    Report file not found: $rptFile" -Level Error -LogFilePath $LogFilePath
@@ -396,6 +406,29 @@ foreach ($wsEntry in $manifest.workspaces) {
 
                 if ($result) {
                     Write-ImportCSV -Type Success -WsName $wsName -ArtifactType 'Report' -ArtifactName $rptEntry.name -Detail 'Imported'
+
+                    # Track cross-workspace reports for Phase 2 rebind
+                    if ($rptEntry.crossWorkspace) {
+                        $newReportId = $null
+                        $orphanDatasetId = $null
+                        if ($result.reports -and $result.reports.Count -gt 0) {
+                            $newReportId = $result.reports[0].id
+                        }
+                        if ($result.datasets -and $result.datasets.Count -gt 0) {
+                            $orphanDatasetId = $result.datasets[0].id
+                        }
+
+                        $crossWorkspaceRebinds += [PSCustomObject]@{
+                            workspaceId          = $workspaceId
+                            workspaceName        = $wsName
+                            newReportId          = $newReportId
+                            reportName           = $rptEntry.name
+                            orphanDatasetId      = $orphanDatasetId
+                            datasetName          = $rptEntry.datasetName
+                            datasetWorkspaceName = $rptEntry.datasetWorkspaceName
+                        }
+                        Write-Log -Message "    Queued cross-workspace rebind for '$($rptEntry.name)' (Phase 2)." -Level Info -LogFilePath $LogFilePath
+                    }
                 }
                 else {
                     Write-ImportCSV -Type Failure -WsName $wsName -ArtifactType 'Report' -ArtifactName $rptEntry.name -Detail 'Import returned null'
@@ -540,6 +573,83 @@ foreach ($wsEntry in $manifest.workspaces) {
             Write-Log -Message "  NOTE: Dashboards cannot be imported via API. Use the manifest for manual recreation." -Level Warning -LogFilePath $LogFilePath
         }
     }
+}
+
+# === Phase 2: Cross-Workspace Report Rebind ===
+if ($crossWorkspaceRebinds.Count -gt 0) {
+    Write-Log -Message "=== Phase 2: Rebinding $($crossWorkspaceRebinds.Count) cross-workspace report(s) ===" -Level Info -LogFilePath $LogFilePath
+
+    foreach ($rebind in $crossWorkspaceRebinds) {
+        if (-not $rebind.newReportId) {
+            Write-Log -Message "  Skipping rebind for '$($rebind.reportName)': no report ID captured from import." -Level Warning -LogFilePath $LogFilePath
+            Write-ImportCSV -Type Failure -WsName $rebind.workspaceName -ArtifactType 'RebindCrossWS' -ArtifactName $rebind.reportName -Detail 'No report ID from import'
+            continue
+        }
+
+        # Find the target workspace by name
+        $targetWs = $null
+        try {
+            $targetWs = Get-PowerBIWorkspace -Scope Organization -Name $rebind.datasetWorkspaceName
+        }
+        catch {
+            Write-Log -Message "  Could not find workspace '$($rebind.datasetWorkspaceName)': $($_.Exception.Message)" -Level Warning -LogFilePath $LogFilePath
+        }
+
+        if (-not $targetWs) {
+            Write-Log -Message "  Cannot rebind '$($rebind.reportName)' — workspace '$($rebind.datasetWorkspaceName)' not found. Import that workspace first or rebind manually." -Level Warning -LogFilePath $LogFilePath
+            Write-ImportCSV -Type Failure -WsName $rebind.workspaceName -ArtifactType 'RebindCrossWS' -ArtifactName $rebind.reportName -Detail "Target workspace '$($rebind.datasetWorkspaceName)' not found"
+            continue
+        }
+
+        # Find the dataset by name in the target workspace
+        $targetDatasetId = $null
+        try {
+            $dsResult = Invoke-PowerBIRestMethod -Url "https://api.powerbi.com/v1.0/myorg/groups/$($targetWs.Id)/datasets" -Method Get | ConvertFrom-Json
+            $matchingDs = $dsResult.value | Where-Object { $_.name -eq $rebind.datasetName } | Select-Object -First 1
+            if ($matchingDs) {
+                $targetDatasetId = $matchingDs.id
+            }
+        }
+        catch {
+            Write-Log -Message "  Failed to enumerate datasets in '$($rebind.datasetWorkspaceName)': $($_.Exception.Message)" -Level Error -LogFilePath $LogFilePath
+        }
+
+        if (-not $targetDatasetId) {
+            Write-Log -Message "  Cannot rebind '$($rebind.reportName)' — dataset '$($rebind.datasetName)' not found in workspace '$($rebind.datasetWorkspaceName)'." -Level Warning -LogFilePath $LogFilePath
+            Write-ImportCSV -Type Failure -WsName $rebind.workspaceName -ArtifactType 'RebindCrossWS' -ArtifactName $rebind.reportName -Detail "Dataset '$($rebind.datasetName)' not found in '$($rebind.datasetWorkspaceName)'"
+            continue
+        }
+
+        # Rebind the imported report
+        if ($PSCmdlet.ShouldProcess("$($rebind.reportName) in $($rebind.workspaceName)", "Rebind to '$($rebind.datasetName)' in '$($rebind.datasetWorkspaceName)'")) {
+            try {
+                $rebindBody = @{ datasetId = $targetDatasetId } | ConvertTo-Json
+                Invoke-PowerBIRestMethod -Url "https://api.powerbi.com/v1.0/myorg/groups/$($rebind.workspaceId)/reports/$($rebind.newReportId)/Rebind" `
+                    -Method Post -Body $rebindBody -ContentType "application/json" -ErrorAction Stop
+                Write-Log -Message "  Rebound '$($rebind.reportName)' to dataset '$($rebind.datasetName)' in '$($rebind.datasetWorkspaceName)'." -Level Success -LogFilePath $LogFilePath
+                Write-ImportCSV -Type Success -WsName $rebind.workspaceName -ArtifactType 'RebindCrossWS' -ArtifactName $rebind.reportName -Detail "Rebound to $targetDatasetId"
+            }
+            catch {
+                Write-Log -Message "  Failed to rebind '$($rebind.reportName)': $($_.Exception.Message)" -Level Error -LogFilePath $LogFilePath
+                Write-ImportCSV -Type Failure -WsName $rebind.workspaceName -ArtifactType 'RebindCrossWS' -ArtifactName $rebind.reportName -Detail $_.Exception.Message
+                continue
+            }
+
+            # Delete the orphaned embedded dataset
+            if ($rebind.orphanDatasetId) {
+                try {
+                    Invoke-PowerBIRestMethod -Url "https://api.powerbi.com/v1.0/myorg/groups/$($rebind.workspaceId)/datasets/$($rebind.orphanDatasetId)" `
+                        -Method Delete -ErrorAction Stop
+                    Write-Log -Message "  Deleted orphaned dataset from '$($rebind.workspaceName)'." -Level Info -LogFilePath $LogFilePath
+                }
+                catch {
+                    Write-Log -Message "  Warning: Could not delete orphaned dataset: $($_.Exception.Message)" -Level Warning -LogFilePath $LogFilePath
+                }
+            }
+        }
+    }
+
+    Write-Log -Message "=== Phase 2 Complete ===" -Level Info -LogFilePath $LogFilePath
 }
 
 # --- Summary ---

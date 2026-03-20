@@ -249,35 +249,105 @@ foreach ($workspace in $workspaces) {
     # --- Reports (.pbix) ---
     $reportsDir = Join-Path $wsExportDir "Reports"
     foreach ($report in $items.Reports) {
-        $totalReports++
+        # Detect cross-workspace (thin) reports — dataset lives in another workspace
+        $isCrossWorkspace = $report.datasetWorkspaceId -and ($report.datasetWorkspaceId -ne $workspace.Id)
 
-        if ($PSCmdlet.ShouldProcess("$($report.name) in $($workspace.Name)", "Export report as .pbix")) {
-            $exportedPath = Export-PBIReportFile `
-                -WorkspaceId $workspace.Id `
-                -ReportId $report.id `
-                -ReportName $report.name `
-                -OutputDirectory $reportsDir `
-                -LogFilePath $LogFilePath
+        if ($isCrossWorkspace -and $workspace.IsOnDedicatedCapacity) {
+            # Cross-workspace report: TOM schema deploy + rebind trick
+            if ($PSCmdlet.ShouldProcess("$($report.name) in $($workspace.Name)", "Export cross-workspace report via TOM schema deploy + rebind")) {
+                $totalReports++
+                $xwsResult = Export-PBICrossWorkspaceReport `
+                    -WorkspaceId $workspace.Id `
+                    -WorkspaceName $workspace.Name `
+                    -ReportId $report.id `
+                    -ReportName $report.name `
+                    -DatasetId $report.datasetId `
+                    -DatasetWorkspaceId $report.datasetWorkspaceId `
+                    -OutputDirectory $reportsDir `
+                    -LogFilePath $LogFilePath
 
-            if ($exportedPath) {
-                $relativePath = "Reports/$([System.IO.Path]::GetFileName($exportedPath))"
-                $wsManifestEntry.reports += [PSCustomObject]@{
-                    id       = $report.id
-                    name     = $report.name
-                    datasetId = $report.datasetId
-                    file     = $relativePath
+                if ($xwsResult) {
+                    $relativePath = "Reports/$([System.IO.Path]::GetFileName($xwsResult.exportedPath))"
+                    $wsManifestEntry.reports += [PSCustomObject]@{
+                        id                     = $report.id
+                        name                   = $report.name
+                        datasetId              = $report.datasetId
+                        datasetWorkspaceId     = $xwsResult.datasetWorkspaceId
+                        datasetWorkspaceName   = $xwsResult.datasetWorkspaceName
+                        datasetName            = $xwsResult.datasetName
+                        crossWorkspace         = $true
+                        file                   = $relativePath
+                    }
+                    $escapedWs = $workspace.Name -replace '"', '""'
+                    $escapedName = $report.name -replace '"', '""'
+                    $escapedFile = $relativePath -replace '"', '""'
+                    Add-Content -Path $SuccessLogPath -Value ('"' + $escapedWs + '","Report(CrossWS)","' + $escapedName + '","' + $escapedFile + '"')
+                    $totalSuccess++
                 }
-                $escapedWs = $workspace.Name -replace '"', '""'
-                $escapedName = $report.name -replace '"', '""'
-                $escapedFile = $relativePath -replace '"', '""'
-                Add-Content -Path $SuccessLogPath -Value ('"' + $escapedWs + '","Report","' + $escapedName + '","' + $escapedFile + '"')
-                $totalSuccess++
+                else {
+                    # Record metadata even on failure so it's visible in the manifest
+                    $wsManifestEntry.reports += [PSCustomObject]@{
+                        id                     = $report.id
+                        name                   = $report.name
+                        datasetId              = $report.datasetId
+                        datasetWorkspaceId     = $report.datasetWorkspaceId
+                        crossWorkspace         = $true
+                        file                   = $null
+                        skipped                = $true
+                        skipReason             = "Cross-workspace export failed"
+                    }
+                    $escapedWs = $workspace.Name -replace '"', '""'
+                    $escapedName = $report.name -replace '"', '""'
+                    Add-Content -Path $FailureLogPath -Value ('"' + $escapedWs + '","Report(CrossWS)","' + $escapedName + '","Cross-workspace export failed"')
+                    $totalFailed++
+                }
             }
-            else {
-                $escapedWs = $workspace.Name -replace '"', '""'
-                $escapedName = $report.name -replace '"', '""'
-                Add-Content -Path $FailureLogPath -Value ('"' + $escapedWs + '","Report","' + $escapedName + '","Export failed"')
-                $totalFailed++
+        }
+        elseif ($isCrossWorkspace) {
+            # Cross-workspace but workspace not on Premium — XMLA endpoint unavailable for TOM
+            Write-Log -Message "    Skipping cross-workspace report '$($report.name)' (workspace not on Premium/PPU — XMLA endpoint required for TOM schema deploy)." -Level Warning -LogFilePath $LogFilePath
+            $wsManifestEntry.reports += [PSCustomObject]@{
+                id                     = $report.id
+                name                   = $report.name
+                datasetId              = $report.datasetId
+                datasetWorkspaceId     = $report.datasetWorkspaceId
+                crossWorkspace         = $true
+                file                   = $null
+                skipped                = $true
+                skipReason             = "Cross-workspace; workspace not on Premium/PPU"
+            }
+        }
+        else {
+            # Normal report — standard export
+            if ($PSCmdlet.ShouldProcess("$($report.name) in $($workspace.Name)", "Export report as .pbix")) {
+                $totalReports++
+                $exportedPath = Export-PBIReportFile `
+                    -WorkspaceId $workspace.Id `
+                    -ReportId $report.id `
+                    -ReportName $report.name `
+                    -OutputDirectory $reportsDir `
+                    -LogFilePath $LogFilePath
+
+                if ($exportedPath) {
+                    $relativePath = "Reports/$([System.IO.Path]::GetFileName($exportedPath))"
+                    $wsManifestEntry.reports += [PSCustomObject]@{
+                        id        = $report.id
+                        name      = $report.name
+                        datasetId = $report.datasetId
+                        file      = $relativePath
+                    }
+                    $escapedWs = $workspace.Name -replace '"', '""'
+                    $escapedName = $report.name -replace '"', '""'
+                    $escapedFile = $relativePath -replace '"', '""'
+                    Add-Content -Path $SuccessLogPath -Value ('"' + $escapedWs + '","Report","' + $escapedName + '","' + $escapedFile + '"')
+                    $totalSuccess++
+                }
+                else {
+                    $escapedWs = $workspace.Name -replace '"', '""'
+                    $escapedName = $report.name -replace '"', '""'
+                    Add-Content -Path $FailureLogPath -Value ('"' + $escapedWs + '","Report","' + $escapedName + '","Export failed"')
+                    $totalFailed++
+                }
             }
         }
     }
@@ -285,9 +355,8 @@ foreach ($workspace in $workspaces) {
     # --- Paginated Reports (.rdl) ---
     $paginatedDir = Join-Path $wsExportDir "PaginatedReports"
     foreach ($pReport in $items.PaginatedReports) {
-        $totalPaginatedReports++
-
         if ($PSCmdlet.ShouldProcess("$($pReport.name) in $($workspace.Name)", "Export paginated report as .rdl")) {
+            $totalPaginatedReports++
             $exportedPath = Export-PBIPaginatedReportFile `
                 -WorkspaceId $workspace.Id `
                 -ReportId $pReport.id `
@@ -320,9 +389,8 @@ foreach ($workspace in $workspaces) {
     # --- Dataflows ---
     $dataflowsDir = Join-Path $wsExportDir "Dataflows"
     foreach ($dataflow in $items.Dataflows) {
-        $totalDataflows++
-
         if ($PSCmdlet.ShouldProcess("$($dataflow.name) in $($workspace.Name)", "Export dataflow as JSON")) {
+            $totalDataflows++
             $exportedPath = Export-PBIDataflowFile `
                 -WorkspaceId $workspace.Id `
                 -DataflowId $dataflow.objectId `
@@ -392,7 +460,6 @@ foreach ($workspace in $workspaces) {
                 continue
             }
 
-            $totalXmlaBackups++
             $backupFileName = "{0}_{1}.abf" -f ($dataset.Name -replace '[<>:"/\\|?*]', '_'), $RunId
 
             $escapedName = $dataset.Name -replace '\\', '\\\\' -replace '"', '\"'
@@ -410,6 +477,7 @@ foreach ($workspace in $workspaces) {
 "@
 
             if ($PSCmdlet.ShouldProcess("$($dataset.Name) in $($workspace.Name)", "XMLA Backup")) {
+                $totalXmlaBackups++
                 try {
                     Write-Log -Message "  Backing up model: $($dataset.Name) -> $backupFileName" -Level Info -LogFilePath $LogFilePath
                     $result = Invoke-ASCmd -ConnectionString $connectionString -Query $tmsl -ErrorAction Stop
@@ -467,8 +535,10 @@ foreach ($workspace in $workspaces) {
 }
 
 # --- Write Manifest ---
-$manifestPath = Save-ExportManifest -Manifest $manifest -ExportPath $ExportRunPath
-Write-Log -Message "Manifest written to: $manifestPath" -Level Success -LogFilePath $LogFilePath
+if ($PSCmdlet.ShouldProcess("$ExportRunPath/manifest.json", "Write export manifest")) {
+    $manifestPath = Save-ExportManifest -Manifest $manifest -ExportPath $ExportRunPath
+    Write-Log -Message "Manifest written to: $manifestPath" -Level Success -LogFilePath $LogFilePath
+}
 
 # --- Summary ---
 Write-Log -Message "=== Export Summary ===" -Level Info -LogFilePath $LogFilePath

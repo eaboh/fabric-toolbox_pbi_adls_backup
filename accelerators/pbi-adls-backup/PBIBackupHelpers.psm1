@@ -162,7 +162,7 @@ function Connect-WorkspaceToDataflowStorage {
         if ($_.Exception.Response) {
             $statusCode = [int]$_.Exception.Response.StatusCode
         }
-        if ($statusCode -eq 400 -or $statusCode -eq 403 -or $errorMsg -match '\b(already assigned|StorageAccountAlreadyAssigned)\b') {
+        if ($statusCode -eq 400 -or $statusCode -eq 403 -or $errorMsg -match '(already assigned|StorageAccountAlreadyAssigned|StorageInUse|AdlsPathAlreadyExists|already exists)') {
             Write-Log -Message "Workspace '$WorkspaceName': ADLS connection skipped (may already be assigned or requires elevated privileges)." -Level Warning -LogFilePath $LogFilePath
         }
         else {
