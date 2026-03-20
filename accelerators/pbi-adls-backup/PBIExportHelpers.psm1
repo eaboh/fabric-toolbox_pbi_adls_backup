@@ -471,7 +471,7 @@ function Export-PBIPaginatedReportFile {
     )
 
     if (-not (Test-Path -LiteralPath $OutputDirectory)) {
-        New-Item -ItemType Directory -LiteralPath $OutputDirectory -Force | Out-Null
+        New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
     }
 
     # Only sanitize truly invalid characters, preserve special chars like brackets
@@ -600,7 +600,7 @@ function Export-PBIDataflowFile {
     )
 
     if (-not (Test-Path -LiteralPath $OutputDirectory)) {
-        New-Item -ItemType Directory -LiteralPath $OutputDirectory -Force | Out-Null
+        New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
     }
 
     # Only sanitize truly invalid characters, preserve special chars like brackets
