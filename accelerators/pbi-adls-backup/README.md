@@ -584,7 +584,8 @@ Copy-Item config.example.json config.json
      - Restores each model via TMSL `restore` command.
    - **Step 6:** Syncs workspace role assignments (additive — never removes users).
    - **Step 7:** Logs dashboard metadata location for manual recreation.
-7. Logs summary with success/failure counts and CSV paths.
+7. **Phase 2 — Cross-workspace report rebind.** After all workspaces are processed, reports that reference a dataset in a different workspace are rebound to the correct dataset by name in the target workspace. Failed rebinds are logged to the failures CSV.
+8. Logs summary with success/failure counts and CSV paths.
 
 ---
 
@@ -637,4 +638,4 @@ The `logs/` directory is created automatically and is git-ignored.
 6. **XMLA Restore modes 2 & 3 require backup CSVs.** `Restore-PBISemanticModels.ps1` modes 2 and 3 look up `.abf` filenames from `Backup_*_successes.csv` files. If no CSV exists, use Mode 1 with `-BackupFileName`.
 7. **Az.Storage required for Import ADLS operations.** The `Import-PBIWorkspace.ps1` script needs `Az.Storage` for ADLS folder rename and `.abf` file copy. If not installed, XMLA restore will skip the ADLS step.
 8. **PBIR reports cannot be exported.** Reports saved in PBIR (Power BI Enhanced Report) format are not downloadable via the Power BI REST API export endpoint and will return 404. These reports are logged as skipped in the export manifest. Exporting PBIR reports requires the Fabric `getDefinition` API, which is outside the scope of this tool.
-9. **Cross-workspace reports require Premium/PPU.** Reports that reference a dataset in another workspace use a TOM schema deploy + rebind trick to export. Both the source dataset workspace and the report workspace must be on a Premium or PPU capacity (XMLA endpoint required).
+9. **Cross-workspace (thin) reports may not export.** Reports that reference a dataset in another workspace are attempted via the standard Export API. If the API returns 404 (e.g. because the report is in PBIR format), the report is logged as skipped with cross-workspace metadata preserved in the manifest. On import, cross-workspace reports are rebound to the correct dataset via Phase 2 rebind.

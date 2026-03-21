@@ -252,12 +252,12 @@ foreach ($workspace in $workspaces) {
     # --- Check Capacity Status (for dedicated capacity workspaces) ---
     if ($workspace.IsOnDedicatedCapacity -and $workspace.CapacityId) {
         $capacityActive = Get-CapacityStatus -CapacityId $workspace.CapacityId -LogFilePath $LogFilePath
-        
+
         if (-not $capacityActive) {
             Write-Log -Message "Workspace '$($workspace.Name)': Skipping content export - capacity is not active (ID: $($workspace.CapacityId))." -Level Warning -LogFilePath $LogFilePath
             $escapedWs = $workspace.Name -replace '"', '""'
             Add-Content -Path $FailureLogPath -Value ('"' + $escapedWs + '","Workspace","All Items","Capacity inactive - workspace skipped"')
-            
+
             # Add workspace entry to manifest (with metadata only)
             $manifest.workspaces += $wsManifestEntry
             continue
@@ -273,102 +273,71 @@ foreach ($workspace in $workspaces) {
         # Detect cross-workspace (thin) reports — dataset lives in another workspace
         $isCrossWorkspace = $report.datasetWorkspaceId -and ($report.datasetWorkspaceId -ne $workspace.Id)
 
-        if ($isCrossWorkspace -and $workspace.IsOnDedicatedCapacity) {
-            # Cross-workspace report: TOM schema deploy + rebind trick
-            if ($PSCmdlet.ShouldProcess("$($report.name) in $($workspace.Name)", "Export cross-workspace report via TOM schema deploy + rebind")) {
-                $totalReports++
-                $xwsResult = Export-PBICrossWorkspaceReport `
-                    -WorkspaceId $workspace.Id `
-                    -WorkspaceName $workspace.Name `
-                    -ReportId $report.id `
-                    -ReportName $report.name `
-                    -DatasetId $report.datasetId `
-                    -DatasetWorkspaceId $report.datasetWorkspaceId `
-                    -OutputDirectory $reportsDir `
-                    -LogFilePath $LogFilePath
+        if ($PSCmdlet.ShouldProcess("$($report.name) in $($workspace.Name)", "Export report as .pbix")) {
+            $totalReports++
+            $exportedPath = Export-PBIReportFile `
+                -WorkspaceId $workspace.Id `
+                -ReportId $report.id `
+                -ReportName $report.name `
+                -OutputDirectory $reportsDir `
+                -LogFilePath $LogFilePath
 
-                if ($xwsResult) {
-                    $relativePath = "Reports/$([System.IO.Path]::GetFileName($xwsResult.exportedPath))"
-                    $wsManifestEntry.reports += [PSCustomObject]@{
-                        id                     = $report.id
-                        name                   = $report.name
-                        datasetId              = $report.datasetId
-                        datasetWorkspaceId     = $xwsResult.datasetWorkspaceId
-                        datasetWorkspaceName   = $xwsResult.datasetWorkspaceName
-                        datasetName            = $xwsResult.datasetName
-                        crossWorkspace         = $true
-                        file                   = $relativePath
-                    }
-                    $escapedWs = $workspace.Name -replace '"', '""'
-                    $escapedName = $report.name -replace '"', '""'
-                    $escapedFile = $relativePath -replace '"', '""'
-                    Add-Content -Path $SuccessLogPath -Value ('"' + $escapedWs + '","Report(CrossWS)","' + $escapedName + '","' + $escapedFile + '"')
-                    $totalSuccess++
+            if ($exportedPath) {
+                $relativePath = "Reports/$([System.IO.Path]::GetFileName($exportedPath))"
+                $reportEntry = [PSCustomObject]@{
+                    id        = $report.id
+                    name      = $report.name
+                    datasetId = $report.datasetId
+                    file      = $relativePath
                 }
-                else {
-                    # Record metadata even on failure so it's visible in the manifest
-                    $wsManifestEntry.reports += [PSCustomObject]@{
-                        id                     = $report.id
-                        name                   = $report.name
-                        datasetId              = $report.datasetId
-                        datasetWorkspaceId     = $report.datasetWorkspaceId
-                        crossWorkspace         = $true
-                        file                   = $null
-                        skipped                = $true
-                        skipReason             = "Cross-workspace export failed"
+                # Add cross-workspace metadata for Import Phase 2 rebind
+                if ($isCrossWorkspace) {
+                    $reportEntry | Add-Member -NotePropertyName crossWorkspace -NotePropertyValue $true
+                    $reportEntry | Add-Member -NotePropertyName datasetWorkspaceId -NotePropertyValue $report.datasetWorkspaceId
+                    # Look up source dataset name and workspace name for rebind
+                    try {
+                        $dsInfo = Invoke-PowerBIRestMethod -Url "https://api.powerbi.com/v1.0/myorg/groups/$($report.datasetWorkspaceId)/datasets/$($report.datasetId)" -Method Get | ConvertFrom-Json
+                        $reportEntry | Add-Member -NotePropertyName datasetName -NotePropertyValue $dsInfo.name
                     }
-                    $escapedWs = $workspace.Name -replace '"', '""'
-                    $escapedName = $report.name -replace '"', '""'
-                    Add-Content -Path $FailureLogPath -Value ('"' + $escapedWs + '","Report(CrossWS)","' + $escapedName + '","Cross-workspace export failed"')
-                    $totalFailed++
+                    catch {
+                        Write-Log -Message "    Could not look up source dataset name: $($_.Exception.Message)" -Level Warning -LogFilePath $LogFilePath
+                    }
+                    try {
+                        $srcWs = Get-PowerBIWorkspace -Scope Organization -Id $report.datasetWorkspaceId
+                        $reportEntry | Add-Member -NotePropertyName datasetWorkspaceName -NotePropertyValue $srcWs.Name
+                    }
+                    catch {
+                        Write-Log -Message "    Could not look up source workspace name: $($_.Exception.Message)" -Level Warning -LogFilePath $LogFilePath
+                    }
                 }
+                $wsManifestEntry.reports += $reportEntry
+                $escapedWs = $workspace.Name -replace '"', '""'
+                $escapedName = $report.name -replace '"', '""'
+                $escapedFile = $relativePath -replace '"', '""'
+                $artifactLabel = if ($isCrossWorkspace) { "Report(CrossWS)" } else { "Report" }
+                Add-Content -Path $SuccessLogPath -Value ('"' + $escapedWs + '","' + $artifactLabel + '","' + $escapedName + '","' + $escapedFile + '"')
+                $totalSuccess++
             }
-        }
-        elseif ($isCrossWorkspace) {
-            # Cross-workspace but workspace not on Premium — XMLA endpoint unavailable for TOM
-            Write-Log -Message "    Skipping cross-workspace report '$($report.name)' (workspace not on Premium/PPU — XMLA endpoint required for TOM schema deploy)." -Level Warning -LogFilePath $LogFilePath
-            $wsManifestEntry.reports += [PSCustomObject]@{
-                id                     = $report.id
-                name                   = $report.name
-                datasetId              = $report.datasetId
-                datasetWorkspaceId     = $report.datasetWorkspaceId
-                crossWorkspace         = $true
-                file                   = $null
-                skipped                = $true
-                skipReason             = "Cross-workspace; workspace not on Premium/PPU"
-            }
-        }
-        else {
-            # Normal report — standard export
-            if ($PSCmdlet.ShouldProcess("$($report.name) in $($workspace.Name)", "Export report as .pbix")) {
-                $totalReports++
-                $exportedPath = Export-PBIReportFile `
-                    -WorkspaceId $workspace.Id `
-                    -ReportId $report.id `
-                    -ReportName $report.name `
-                    -OutputDirectory $reportsDir `
-                    -LogFilePath $LogFilePath
-
-                if ($exportedPath) {
-                    $relativePath = "Reports/$([System.IO.Path]::GetFileName($exportedPath))"
+            else {
+                # Export failed (404 for cross-workspace/PBIR, or other error)
+                if ($isCrossWorkspace) {
                     $wsManifestEntry.reports += [PSCustomObject]@{
-                        id        = $report.id
-                        name      = $report.name
-                        datasetId = $report.datasetId
-                        file      = $relativePath
+                        id                 = $report.id
+                        name               = $report.name
+                        datasetId          = $report.datasetId
+                        datasetWorkspaceId = $report.datasetWorkspaceId
+                        crossWorkspace     = $true
+                        file               = $null
+                        skipped            = $true
+                        skipReason         = "Cross-workspace report could not be exported as .pbix (likely PBIR format)"
                     }
-                    $escapedWs = $workspace.Name -replace '"', '""'
-                    $escapedName = $report.name -replace '"', '""'
-                    $escapedFile = $relativePath -replace '"', '""'
-                    Add-Content -Path $SuccessLogPath -Value ('"' + $escapedWs + '","Report","' + $escapedName + '","' + $escapedFile + '"')
-                    $totalSuccess++
+                    Write-Log -Message "    Cross-workspace report '$($report.name)' could not be exported. Recorded metadata for reference." -Level Warning -LogFilePath $LogFilePath
                 }
-                else {
-                    $escapedWs = $workspace.Name -replace '"', '""'
-                    $escapedName = $report.name -replace '"', '""'
-                    Add-Content -Path $FailureLogPath -Value ('"' + $escapedWs + '","Report","' + $escapedName + '","Export failed"')
-                    $totalFailed++
-                }
+                $escapedWs = $workspace.Name -replace '"', '""'
+                $escapedName = $report.name -replace '"', '""'
+                $artifactLabel = if ($isCrossWorkspace) { "Report(CrossWS)" } else { "Report" }
+                Add-Content -Path $FailureLogPath -Value ('"' + $escapedWs + '","' + $artifactLabel + '","' + $escapedName + '","Export failed"')
+                $totalFailed++
             }
         }
     }

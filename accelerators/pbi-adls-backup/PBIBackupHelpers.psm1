@@ -606,7 +606,9 @@ function Get-CapacityStatus {
     .SYNOPSIS
         Checks if a capacity is active and available for operations.
     .DESCRIPTION
-        Queries the Power BI Admin API to determine if a capacity is in an active state.
+        Queries the Power BI Admin API (list all capacities) to determine if a
+        capacity is in an active state. Uses the list endpoint rather than the
+        individual capacity endpoint, which does not support Fabric F-SKU capacities.
         Returns $true if active, $false if paused/inactive or if the check fails.
     .OUTPUTS
         Boolean indicating whether the capacity is active.
@@ -620,21 +622,25 @@ function Get-CapacityStatus {
     )
 
     try {
-        $endpoint = "https://api.powerbi.com/v1.0/myorg/admin/capacities/$CapacityId"
-        $response = Invoke-PowerBIRestMethod -Url $endpoint -Method Get -ErrorAction Stop | ConvertFrom-Json
-        
-        if ($response.state -eq "Active") {
+        $response = Invoke-PowerBIRestMethod -Url "https://api.powerbi.com/v1.0/myorg/admin/capacities" -Method Get -ErrorAction Stop | ConvertFrom-Json
+        $capacity = $response.value | Where-Object { $_.id -eq $CapacityId } | Select-Object -First 1
+
+        if (-not $capacity) {
+            Write-Log -Message "  Capacity $CapacityId not found in admin capacities list." -Level Warning -LogFilePath $LogFilePath
+            return $true  # Not found in list — assume active, let individual calls fail with clear errors
+        }
+
+        if ($capacity.state -eq "Active") {
             return $true
         }
         else {
-            Write-Log -Message "  Capacity $CapacityId is in state: $($response.state)" -Level Warning -LogFilePath $LogFilePath
+            Write-Log -Message "  Capacity $CapacityId ($($capacity.displayName)) is in state: $($capacity.state)" -Level Warning -LogFilePath $LogFilePath
             return $false
         }
     }
     catch {
         Write-Log -Message "  Warning: Could not retrieve capacity status for $CapacityId : $($_.Exception.Message)" -Level Warning -LogFilePath $LogFilePath
-        # Return false on error to prevent operations on potentially inactive capacity
-        return $false
+        return $true  # Assume active if admin API fails — individual calls will fail with meaningful errors
     }
 }
 
